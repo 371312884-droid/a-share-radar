@@ -195,7 +195,12 @@ def fetch_etf_kline(symbol: str, force: bool = False) -> pd.DataFrame:
     return load_kline(code, "etf")
 
 
-def fetch_stock_kline(symbol: str, force: bool = False, years: int = 4) -> pd.DataFrame:
+def fetch_stock_kline(
+    symbol: str,
+    force: bool = False,
+    years: int = 4,
+    allow_sina_fallback: bool = True,
+) -> pd.DataFrame:
     code, prefixed = normalize_a_symbol(symbol, "stock")
     if not force:
         cached = load_kline(code, "stock")
@@ -213,7 +218,7 @@ def fetch_stock_kline(symbol: str, force: bool = False, years: int = 4) -> pd.Da
     except Exception:
         pass
 
-    if df.empty:
+    if df.empty and allow_sina_fallback:
         try:
             raw = ak.stock_zh_a_hist_sina(
                 symbol=prefixed, start_date=start_str, end_date=end_str, adjust="qfq"
@@ -1515,6 +1520,307 @@ def sync_all_core_data(
         {"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "summary": summary},
     )
     return summary
+
+
+def fetch_full_market_funnel_candidates(
+    max_stocks: int = 120,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Stage-1 Official + Institutional Research Bulk Funnel across ALL ~5,500 A-shares (~4s parallel!).
+    Combines:
+      1. Official Shareholder Count (全市场 5,500+ 股最新股东户数变化 -> 抓筹码骤降/主力吸筹)
+      2. Broker Earnings Consensus (全市场 2,700+ 股券商研报盈利预测 -> Forward PE & 2027 EPS增速 & 买入评级)
+      3. Institutional Research Visits (近45天机构密集调研家数 -> 抓缩量市活跃弹性股)
+      4. Sina Latest Broker Ratings & Sub-Industry Map (5,900+ 研报评级 + 细分行业 + 目标价)
+      5. Official CSIndex CSI500 (中证500中盘) + CSI1000 (中证1000小盘) constituents
+    """
+    cache_key = "market_funnel_pool_v46"
+    if not force:
+        cached, updated = load_kv(cache_key)
+        if isinstance(cached, dict) and cached.get("candidates") and _is_timestamp_today(updated):
+            return cached
+
+    d_jg = (datetime.now() - timedelta(days=45)).strftime("%Y%m%d")
+    tasks = {
+        "gdhs": lambda: ak.stock_zh_a_gdhs(symbol="最新"),
+        "pf": lambda: ak.stock_profit_forecast_em(),
+        "jgdy": lambda: ak.stock_jgdy_tj_em(date=d_jg),
+        "sina_res": lambda: ak.stock_institute_recommend(symbol="最新投资评级"),
+        "csi500": lambda: ak.index_stock_cons_csindex(symbol="000905"),
+        "csi1000": lambda: ak.index_stock_cons_csindex(symbol="000852"),
+    }
+    raw: dict[str, pd.DataFrame] = {}
+    ex = ThreadPoolExecutor(max_workers=6)
+    fmap = {ex.submit(fn): k for k, fn in tasks.items()}
+    try:
+        for fut in as_completed(fmap, timeout=16.0):
+            k = fmap[fut]
+            try:
+                df = fut.result(timeout=1.0)
+                if isinstance(df, pd.DataFrame) and not df.empty:
+                    raw[k] = df
+            except Exception:
+                pass
+    except Exception:
+        pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+    # Index sets for CSI500 / CSI1000 elasticity tagging
+    csi500_set: set[str] = set()
+    csi1000_set: set[str] = set()
+    if "csi500" in raw and "成分券代码" in raw["csi500"].columns:
+        csi500_set = set(raw["csi500"]["成分券代码"].astype(str).str.zfill(6))
+    if "csi1000" in raw and "成分券代码" in raw["csi1000"].columns:
+        csi1000_set = set(raw["csi1000"]["成分券代码"].astype(str).str.zfill(6))
+
+    # Build unified per-stock institutional profile dict keyed by 6-digit code
+    book: dict[str, dict[str, Any]] = {}
+
+    def _ensure(code: str, name: str = "") -> dict[str, Any] | None:
+        c = str(code).strip().zfill(6)
+        if not c.isdigit() or len(c) != 6 or c.startswith(("8", "4", "9", "2")):
+            return None
+        nm = str(name or "").strip()
+        if any(bad in nm.upper() for bad in ("ST", "退")):
+            return None
+        rec = book.get(c)
+        if rec is None:
+            rec = {
+                "symbol": c,
+                "name": nm,
+                "sector": "",
+                "price": None,
+                "mkt_cap_yi": None,
+                "holder_chg_pct": None,
+                "holder_interval_ret": None,
+                "research_count": 0,
+                "buy_ratings": 0,
+                "overweight_ratings": 0,
+                "eps_2026": None,
+                "eps_2027": None,
+                "eps_growth_pct": None,
+                "forward_pe": None,
+                "jgdy_count": 0,
+                "target_price": None,
+                "in_csi500": c in csi500_set,
+                "in_csi1000": c in csi1000_set,
+                "funnel_tags": [],
+            }
+            book[c] = rec
+        elif nm and not rec["name"]:
+            rec["name"] = nm
+        return rec
+
+    # 1. Official Shareholder Count (5,500+ stocks)
+    gd_df = raw.get("gdhs")
+    if gd_df is not None and not gd_df.empty and "代码" in gd_df.columns:
+        for r in gd_df.itertuples(index=False):
+            rec = _ensure(getattr(r, "代码", ""), getattr(r, "名称", ""))
+            if rec is None:
+                continue
+            p = pd.to_numeric(getattr(r, "最新价", None), errors="coerce")
+            mv = pd.to_numeric(getattr(r, "总市值", None), errors="coerce")
+            hc = pd.to_numeric(getattr(r, "_7", None), errors="coerce")  # fallback below
+            # Robust column read via dict-free fast access:
+            if pd.notna(p) and p > 0:
+                rec["price"] = float(p)
+            if pd.notna(mv) and mv > 0:
+                rec["mkt_cap_yi"] = round(float(mv) / 1e8, 1)
+        if "股东户数-增减比例" in gd_df.columns:
+            codes_col = gd_df["代码"].astype(str).str.zfill(6)
+            hc_col = pd.to_numeric(gd_df["股东户数-增减比例"], errors="coerce")
+            ret_col = pd.to_numeric(gd_df.get("区间涨跌幅"), errors="coerce") if "区间涨跌幅" in gd_df.columns else pd.Series([np.nan] * len(gd_df))
+            for c, hc, ir in zip(codes_col, hc_col, ret_col):
+                rec = book.get(c)
+                if rec is not None:
+                    if pd.notna(hc):
+                        rec["holder_chg_pct"] = round(float(hc), 2)
+                    if pd.notna(ir):
+                        rec["holder_interval_ret"] = round(float(ir), 2)
+
+    # 2. Broker Earnings Consensus (2,765 stocks)
+    pf_df = raw.get("pf")
+    if pf_df is not None and not pf_df.empty and "代码" in pf_df.columns:
+        eps_cols = [c for c in pf_df.columns if "预测每股收益" in str(c)]
+        eps_cols_sorted = sorted(eps_cols)
+        c_curr_eps = eps_cols_sorted[-3] if len(eps_cols_sorted) >= 3 else (eps_cols_sorted[0] if eps_cols_sorted else None)
+        c_next_eps = eps_cols_sorted[-2] if len(eps_cols_sorted) >= 2 else None
+        # Prefer 2026 & 2027 explicitly when present
+        for ec in eps_cols_sorted:
+            if "2026" in str(ec):
+                c_curr_eps = ec
+            if "2027" in str(ec):
+                c_next_eps = ec
+        buy_col = next((c for c in pf_df.columns if "买入" in str(c)), None)
+        ow_col = next((c for c in pf_df.columns if "增持" in str(c)), None)
+
+        for row in pf_df.to_dict(orient="records"):
+            rec = _ensure(row.get("代码", ""), row.get("名称", ""))
+            if rec is None:
+                continue
+            rc = pd.to_numeric(row.get("研报数"), errors="coerce")
+            bc = pd.to_numeric(row.get(buy_col), errors="coerce") if buy_col else np.nan
+            oc = pd.to_numeric(row.get(ow_col), errors="coerce") if ow_col else np.nan
+            e0 = pd.to_numeric(row.get(c_curr_eps), errors="coerce") if c_curr_eps else np.nan
+            e1 = pd.to_numeric(row.get(c_next_eps), errors="coerce") if c_next_eps else np.nan
+            if pd.notna(rc):
+                rec["research_count"] = int(rc)
+            if pd.notna(bc):
+                rec["buy_ratings"] = int(bc)
+            if pd.notna(oc):
+                rec["overweight_ratings"] = int(oc)
+            if pd.notna(e0) and e0 > 0:
+                rec["eps_2026"] = round(float(e0), 3)
+                if rec["price"] and rec["price"] > 0:
+                    rec["forward_pe"] = round(rec["price"] / float(e0), 1)
+            if pd.notna(e1) and e1 > 0:
+                rec["eps_2027"] = round(float(e1), 3)
+                if pd.notna(e0) and e0 > 0.05:
+                    g = (float(e1) / float(e0) - 1.0) * 100.0
+                    if -60.0 <= g <= 300.0:
+                        rec["eps_growth_pct"] = round(g, 1)
+
+    # 3. Institutional Research Visits (last 45 days)
+    jg_df = raw.get("jgdy")
+    if jg_df is not None and not jg_df.empty and "代码" in jg_df.columns and "接待机构数量" in jg_df.columns:
+        jg_work = jg_df[["代码", "名称", "接待机构数量"]].copy()
+        jg_work["代码"] = jg_work["代码"].astype(str).str.zfill(6)
+        jg_work["cnt"] = pd.to_numeric(jg_work["接待机构数量"], errors="coerce").fillna(0)
+        agg = jg_work.groupby("代码", as_index=False).agg({"名称": "first", "cnt": "sum"})
+        for r in agg.itertuples(index=False):
+            rec = _ensure(r.代码, r.名称)
+            if rec is not None:
+                rec["jgdy_count"] = int(r.cnt)
+
+    # 4. Sina Latest Broker Ratings + Sub-Industry Mapping (5,941 records)
+    sr_df = raw.get("sina_res")
+    if sr_df is not None and not sr_df.empty and "股票代码" in sr_df.columns:
+        sr_dedup = sr_df.drop_duplicates(subset=["股票代码"], keep="first")
+        for row in sr_dedup.to_dict(orient="records"):
+            rec = _ensure(row.get("股票代码", ""), row.get("股票名称", ""))
+            if rec is None:
+                continue
+            ind_nm = str(row.get("行业", "") or "").strip()
+            if ind_nm and ind_nm != "nan":
+                rec["sector"] = ind_nm
+            tp = pd.to_numeric(row.get("目标价"), errors="coerce")
+            if pd.notna(tp) and tp > 0:
+                rec["target_price"] = round(float(tp), 2)
+            rating = str(row.get("最新评级", "") or "")
+            if rec["research_count"] == 0 and any(k in rating for k in ("买入", "增持", "强推", "推荐")):
+                rec["research_count"] = 1
+                rec["buy_ratings"] = 1
+
+    # 5. CSI500 / CSI1000 fallback ensure (in case Eastmoney bulk endpoints timeout on overseas cloud)
+    for key_idx, label in (("csi500", "中证500弹性"), ("csi1000", "中证1000弹性")):
+        idf = raw.get(key_idx)
+        if idf is not None and not idf.empty and "成分券代码" in idf.columns:
+            for r in idf.itertuples(index=False):
+                rec = _ensure(getattr(r, "成分券代码", ""), getattr(r, "成分券名称", ""))
+                if rec is not None and not rec["sector"]:
+                    rec["sector"] = label
+
+    # Clean invalid names & build 4 high-elasticity institutional tracks
+    valid_recs = [
+        r for r in book.values()
+        if r["name"] and not any(bad in r["name"].upper() for bad in ("ST", "退"))
+        and (r["mkt_cap_yi"] is None or r["mkt_cap_yi"] >= 45.0)
+    ]
+
+    # Track A: Official Shareholder Count Sharply Shrinking (筹码集中主力吸筹, 45亿~1500亿弹性池)
+    track_chip = sorted(
+        [
+            r for r in valid_recs
+            if r["holder_chg_pct"] is not None
+            and r["holder_chg_pct"] <= -4.5
+            and (r["mkt_cap_yi"] is None or 45.0 <= r["mkt_cap_yi"] <= 1500.0)
+            and (r["research_count"] >= 2 or r["in_csi500"] or r["in_csi1000"])
+        ],
+        key=lambda x: x["holder_chg_pct"],
+    )[:36]
+    for r in track_chip:
+        r["funnel_tags"].append("筹码骤降")
+
+    # Track B: Dense Institutional Research Visits (缩量市机构扎堆调研弹性股)
+    track_jgdy = sorted(
+        [
+            r for r in valid_recs
+            if r["jgdy_count"] >= 15
+            and (r["mkt_cap_yi"] is None or 45.0 <= r["mkt_cap_yi"] <= 1500.0)
+            and (r["research_count"] >= 1 or r["in_csi500"] or r["in_csi1000"])
+        ],
+        key=lambda x: x["jgdy_count"],
+        reverse=True,
+    )[:36]
+    for r in track_jgdy:
+        r["funnel_tags"].append("机构密调")
+
+    # Track C: Broker Consensus High Growth + Reasonable Forward PE (中证500/1000 & 研报高成长弹性)
+    track_growth = sorted(
+        [
+            r for r in valid_recs
+            if r["research_count"] >= 4
+            and (r["buy_ratings"] + r["overweight_ratings"]) >= max(3, int(r["research_count"] * 0.7))
+            and r["eps_growth_pct"] is not None
+            and r["eps_growth_pct"] >= 15.0
+            and (r["forward_pe"] is None or 6.0 <= r["forward_pe"] <= 50.0)
+            and (r["mkt_cap_yi"] is None or 50.0 <= r["mkt_cap_yi"] <= 1500.0)
+        ],
+        key=lambda x: (x["in_csi500"] or x["in_csi1000"], x["research_count"] * 1.5 + (x["eps_growth_pct"] or 0) * 0.4),
+        reverse=True,
+    )[:36]
+    for r in track_growth:
+        r["funnel_tags"].append("研报高增")
+
+    # Track D: Sina Recent Broker Upgrade + CSI500/1000 Active Mid-Small Caps (resilient fallback)
+    track_mid = sorted(
+        [
+            r for r in valid_recs
+            if (r["in_csi500"] or r["in_csi1000"]) and r["research_count"] >= 1
+        ],
+        key=lambda x: (x["research_count"] + (10 if x["jgdy_count"] >= 10 else 0) + (8 if (x["holder_chg_pct"] or 0) <= -3 else 0)),
+        reverse=True,
+    )[:36]
+    for r in track_mid:
+        if "中盘弹性" not in r["funnel_tags"]:
+            r["funnel_tags"].append("中盘弹性")
+
+    # Merge & deduplicate while preserving highest multi-track overlap first
+    merged_map: dict[str, dict[str, Any]] = {}
+    for bucket in (track_chip, track_jgdy, track_growth, track_mid):
+        for r in bucket:
+            merged_map[r["symbol"]] = r
+
+    candidates = sorted(
+        merged_map.values(),
+        key=lambda x: (
+            len(x["funnel_tags"]),
+            (1 if (x["holder_chg_pct"] or 0) <= -5 else 0) + (1 if x["jgdy_count"] >= 20 else 0),
+            x["research_count"],
+        ),
+        reverse=True,
+    )[:max_stocks]
+
+    for c in candidates:
+        if not c["sector"]:
+            c["sector"] = "中证500成长" if c["in_csi500"] else ("中证1000弹性" if c["in_csi1000"] else "A股活跃精选")
+
+    result = {
+        "candidates": candidates,
+        "stats": {
+            "total_market_scanned": len(book),
+            "gdhs_n": len(gd_df) if gd_df is not None else 0,
+            "pf_n": len(pf_df) if pf_df is not None else 0,
+            "jgdy_n": len(jg_df) if jg_df is not None else 0,
+            "sina_n": len(sr_df) if sr_df is not None else 0,
+            "selected_n": len(candidates),
+        },
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    if candidates:
+        save_kv(cache_key, result)
+    return result
 
 
 def load_all_indices_dfs() -> dict[str, pd.DataFrame]:

@@ -57,7 +57,8 @@ def add_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out["boll_width_pct"] = (
         out["boll_width"]
         .rolling(250, min_periods=30)
-        .apply(lambda x: (x <= x.iloc[-1]).mean() * 100, raw=False)
+        .rank(pct=True)
+        * 100.0
     )
 
     # 4. ATR(14) & Intraday Amplitude
@@ -162,10 +163,15 @@ def add_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out["vwmacd_dea"] = out["vwmacd_dif"].ewm(span=9, adjust=False).mean()
     out["vwmacd_hist"] = (out["vwmacd_dif"] - out["vwmacd_dea"]) * 2.0
 
-    # 10c. CCI(14): Commodity Channel Index (±150 extreme levels + peak trendline divergence)
+    # 10c. CCI(14): Commodity Channel Index (fast vectorized NumPy sliding window MAD!)
     tp = (high + low + close) / 3.0
     tp_ma14 = tp.rolling(14, min_periods=7).mean()
-    tp_md14 = tp.rolling(14, min_periods=7).apply(lambda x: np.mean(np.abs(x - np.mean(x))), raw=True).replace(0, np.nan)
+    tp_vals = tp.to_numpy(dtype=float)
+    md_arr = np.full(len(tp_vals), np.nan, dtype=float)
+    if len(tp_vals) >= 14:
+        win14 = np.lib.stride_tricks.sliding_window_view(tp_vals, 14)
+        md_arr[13:] = np.nanmean(np.abs(win14 - np.nanmean(win14, axis=1, keepdims=True)), axis=1)
+    tp_md14 = pd.Series(md_arr, index=tp.index).replace(0, np.nan)
     out["cci14"] = (tp - tp_ma14) / (0.015 * tp_md14)
 
     return out
@@ -314,7 +320,7 @@ def compute_adaptive_top_bottom(
     w = ind.copy()
 
     def _roll_pct(s: pd.Series, win: int = 250) -> pd.Series:
-        return s.rolling(win, min_periods=40).apply(lambda x: (x <= x.iloc[-1]).mean() * 100, raw=False)
+        return s.rolling(win, min_periods=40).rank(pct=True) * 100.0
 
     bias20_p = _roll_pct(w["bias_20"])
     bias60_p = _roll_pct(w["bias_60"])
