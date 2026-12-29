@@ -1,0 +1,19 @@
+# Python & virtual env
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local SQLite database & market cache (NEVER upload personal holdings!)
+cache/
+*.db
+*.sqlite3
+
+# Local secrets (NEVER upload passwords or portfolio secrets to GitHub!)
+.streamlit/secrets.toml
+.env
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log
