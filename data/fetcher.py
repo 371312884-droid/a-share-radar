@@ -3,13 +3,35 @@
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError, as_completed
 from datetime import datetime, timedelta
+import socket
 from typing import Any, Callable
 
 import akshare as ak
 import numpy as np
 import pandas as pd
+
+# Prevent overseas cloud servers from hanging indefinitely on blocked/slow domestic endpoints
+socket.setdefaulttimeout(12.0)
+
+# Warm up V8 (py_mini_racer) ONCE on the main thread so parallel Sina/THS fetches never race V8 pool init
+try:
+    import py_mini_racer as _pmr
+
+    _pmr.MiniRacer().eval("1+1")
+except Exception:
+    pass
+
+
+def _call_with_timeout(fn: Callable[[], Any], timeout_sec: float = 16.0) -> Any:
+    """Run a network fetcher with a hard wall-clock timeout without blocking shutdown."""
+    ex = ThreadPoolExecutor(max_workers=1)
+    fut = ex.submit(fn)
+    try:
+        return fut.result(timeout=timeout_sec)
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
 from data.db import (
     get_latest_kline_date,
@@ -771,27 +793,54 @@ def fetch_external_macro(force: bool = False) -> dict[str, Any]:
             }
         )
 
-    try:
-        _summarize_series("纳斯达克综合", "美股", ak.index_us_daily_sina(symbol=".IXIC"), weight=3.5)
-    except Exception:
-        pass
-    try:
-        _summarize_series("标普500", "美股", ak.index_us_daily_sina(symbol=".INX"), weight=3.0)
-    except Exception:
-        pass
-    try:
-        _summarize_series("恒生科技指数", "港股/中概", ak.index_hk_daily_sina(symbol="HSTECH"), weight=5.0)
-    except Exception:
-        pass
-    try:
-        _summarize_series("恒生指数", "港股/中概", ak.index_hk_daily_sina(symbol="HSI"), weight=3.5)
-    except Exception:
-        pass
+    def _fetch_ext_tasks() -> dict[str, Any]:
+        tasks = {
+            "IXIC": lambda: ak.index_us_daily_sina(symbol=".IXIC"),
+            "INX": lambda: ak.index_us_daily_sina(symbol=".INX"),
+            "HSTECH": lambda: ak.index_hk_daily_sina(symbol="HSTECH"),
+            "HSI": lambda: ak.index_hk_daily_sina(symbol="HSI"),
+            "FX": lambda: ak.fx_boc_rate_sina(
+                symbol="美元",
+                start_date=(datetime.now() - timedelta(days=45)).strftime("%Y%m%d"),
+                end_date=datetime.now().strftime("%Y%m%d"),
+            ),
+            "US10Y": lambda: ak.bond_zh_us_yield_em(
+                start_date=(datetime.now() - timedelta(days=90)).strftime("%Y%m%d")
+            ),
+            "AU0": lambda: ak.futures_zh_daily_sina(symbol="AU0"),
+            "SC0": lambda: ak.futures_zh_daily_sina(symbol="SC0"),
+        }
+        out: dict[str, Any] = {}
+        ex = ThreadPoolExecutor(max_workers=6)
+        fmap = {ex.submit(fn): k for k, fn in tasks.items()}
+        try:
+            for fut in as_completed(fmap, timeout=14.0):
+                k = fmap[fut]
+                try:
+                    out[k] = fut.result(timeout=1.0)
+                except Exception:
+                    out[k] = None
+        except Exception:
+            pass
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+        return out
+
+    ext_raw = _fetch_ext_tasks()
+    for key_name, disp, cat, wt in (
+        ("IXIC", "纳斯达克综合", "美股", 3.5),
+        ("INX", "标普500", "美股", 3.0),
+        ("HSTECH", "恒生科技指数", "港股/中概", 5.0),
+        ("HSI", "恒生指数", "港股/中概", 3.5),
+    ):
+        try:
+            if ext_raw.get(key_name) is not None:
+                _summarize_series(disp, cat, ext_raw[key_name], weight=wt)
+        except Exception:
+            pass
 
     try:
-        start_fx = (datetime.now() - timedelta(days=45)).strftime("%Y%m%d")
-        end_fx = datetime.now().strftime("%Y%m%d")
-        fx = ak.fx_boc_rate_sina(symbol="美元", start_date=start_fx, end_date=end_fx)
+        fx = ext_raw.get("FX")
         if fx is not None and len(fx) >= 6 and "央行中间价" in fx.columns:
             fx = fx.copy()
             fx["date"] = pd.to_datetime(fx["日期"])
@@ -816,7 +865,7 @@ def fetch_external_macro(force: bool = False) -> dict[str, Any]:
         pass
 
     try:
-        b = ak.bond_zh_us_yield_em(start_date=(datetime.now() - timedelta(days=90)).strftime("%Y%m%d"))
+        b = ext_raw.get("US10Y")
         if b is not None and not b.empty and "美国国债收益率10年" in b.columns:
             us10 = b[["日期", "美国国债收益率10年"]].dropna().copy()
             us10["val"] = pd.to_numeric(us10["美国国债收益率10年"], errors="coerce")
@@ -837,14 +886,12 @@ def fetch_external_macro(force: bool = False) -> dict[str, Any]:
     except Exception:
         pass
 
-    try:
-        _summarize_series("沪金期货主连(黄金)", "贵金属/商品", ak.futures_zh_daily_sina(symbol="AU0"), weight=0.0)
-    except Exception:
-        pass
-    try:
-        _summarize_series("上海原油主连", "贵金属/商品", ak.futures_zh_daily_sina(symbol="SC0"), weight=0.0)
-    except Exception:
-        pass
+    for key_name, disp in (("AU0", "沪金期货主连(黄金)"), ("SC0", "上海原油主连")):
+        try:
+            if ext_raw.get(key_name) is not None:
+                _summarize_series(disp, "贵金属/商品", ext_raw[key_name], weight=0.0)
+        except Exception:
+            pass
 
     score = int(np.clip(round(score), 0, 100))
     if score >= 62:
@@ -1202,126 +1249,161 @@ def fetch_bruce_three_layer_data(force: bool = False) -> dict[str, Any]:
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
 
-    # 1. DR007 (FDR007 from China Money Net — max 1-year query window per API limit)
-    try:
+    # Fetch all 5 Bruce 3-layer components concurrently with strict timeouts so overseas cloud never hangs!
+    recent_weekdays = [
+        today - timedelta(days=back)
+        for back in range(0, 12)
+        if (today - timedelta(days=back)).weekday() < 5
+    ][:8]
+
+    def _task_dr007() -> list[dict[str, Any]]:
         start_r = (today - timedelta(days=340)).strftime("%Y%m%d")
         end_r = today.strftime("%Y%m%d")
         dr = ak.interest_rate_repo_hist_cm(start_date=start_r, end_date=end_r)
-        if dr is not None and not dr.empty and "FDR007" in dr.columns:
-            dr = dr[["date", "FDR007"]].copy()
-            dr["date"] = pd.to_datetime(dr["date"], errors="coerce")
-            dr["dr007"] = pd.to_numeric(dr["FDR007"], errors="coerce")
-            dr = dr.dropna().sort_values("date")
-            payload["dr007_history"] = [
-                {"date": r.date.strftime("%Y-%m-%d"), "dr007": round(float(r.dr007), 3)}
-                for r in dr.tail(260).itertuples(index=False)
-            ]
-    except Exception:
-        pass
+        if dr is None or dr.empty or "FDR007" not in dr.columns:
+            return []
+        dr = dr[["date", "FDR007"]].copy()
+        dr["date"] = pd.to_datetime(dr["date"], errors="coerce")
+        dr["dr007"] = pd.to_numeric(dr["FDR007"], errors="coerce")
+        dr = dr.dropna().sort_values("date")
+        return [
+            {"date": r.date.strftime("%Y-%m-%d"), "dr007": round(float(r.dr007), 3)}
+            for r in dr.tail(260).itertuples(index=False)
+        ]
 
-    # 2. Buffett Indicator (Total Market Cap / GDP — 10-year percentile)
-    try:
+    def _task_buffett() -> list[dict[str, Any]]:
         bf = ak.stock_buffett_index_lg()
-        if bf is not None and not bf.empty and "总市值" in bf.columns and "GDP" in bf.columns:
-            bf = bf.copy()
-            bf["date"] = pd.to_datetime(bf["日期"], errors="coerce")
-            bf["mv"] = pd.to_numeric(bf["总市值"], errors="coerce")
-            bf["gdp"] = pd.to_numeric(bf["GDP"], errors="coerce")
-            bf = bf.dropna(subset=["date", "mv", "gdp"])
-            bf = bf[bf["gdp"] > 0].sort_values("date")
-            bf["ratio_pct"] = (bf["mv"] / bf["gdp"]) * 100.0
-            payload["buffett_history"] = [
-                {
-                    "date": r.date.strftime("%Y-%m-%d"),
-                    "ratio_pct": round(float(r.ratio_pct), 2),
-                    "mv": round(float(r.mv), 1),
-                    "gdp": round(float(r.gdp), 1),
-                }
-                for r in bf.tail(2500).itertuples(index=False)
-            ]
-    except Exception:
-        pass
+        if bf is None or bf.empty or "总市值" not in bf.columns or "GDP" not in bf.columns:
+            return []
+        bf = bf.copy()
+        bf["date"] = pd.to_datetime(bf["日期"], errors="coerce")
+        bf["mv"] = pd.to_numeric(bf["总市值"], errors="coerce")
+        bf["gdp"] = pd.to_numeric(bf["GDP"], errors="coerce")
+        bf = bf.dropna(subset=["date", "mv", "gdp"])
+        bf = bf[bf["gdp"] > 0].sort_values("date")
+        bf["ratio_pct"] = (bf["mv"] / bf["gdp"]) * 100.0
+        return [
+            {
+                "date": r.date.strftime("%Y-%m-%d"),
+                "ratio_pct": round(float(r.ratio_pct), 2),
+                "mv": round(float(r.mv), 1),
+                "gdp": round(float(r.gdp), 1),
+            }
+            for r in bf.tail(2500).itertuples(index=False)
+        ]
 
-    # 3. IF0 (HS300 Index Futures) vs HS300 Spot Basis & Annualized Discount
-    try:
+    def _task_if_basis() -> list[dict[str, Any]]:
         if_df = _std_kline(ak.futures_zh_daily_sina(symbol="IF0"))
         hs_df = fetch_index_kline("sh000300", force=False)
-        if not if_df.empty and not hs_df.empty:
-            m = pd.merge(
-                if_df[["date", "close"]].rename(columns={"close": "if_close"}),
-                hs_df[["date", "close"]].rename(columns={"close": "spot_close"}),
-                on="date",
-                how="inner",
-            ).sort_values("date")
-            m["basis_pts"] = m["if_close"] - m["spot_close"]
-            m["basis_pct"] = (m["basis_pts"] / m["spot_close"]) * 100.0
-            # Approximate annualized basis assuming average ~22 trading days (~1 month) to main contract expiry
-            m["ann_basis_pct"] = m["basis_pct"] * 12.0
-            payload["if_basis_history"] = [
-                {
-                    "date": r.date.strftime("%Y-%m-%d"),
-                    "if_close": round(float(r.if_close), 2),
-                    "spot_close": round(float(r.spot_close), 2),
-                    "basis_pts": round(float(r.basis_pts), 2),
-                    "basis_pct": round(float(r.basis_pct), 2),
-                    "ann_basis_pct": round(float(r.ann_basis_pct), 2),
-                }
-                for r in m.tail(250).itertuples(index=False)
-            ]
-    except Exception:
-        pass
+        if if_df.empty or hs_df.empty:
+            return []
+        m = pd.merge(
+            if_df[["date", "close"]].rename(columns={"close": "if_close"}),
+            hs_df[["date", "close"]].rename(columns={"close": "spot_close"}),
+            on="date",
+            how="inner",
+        ).sort_values("date")
+        m["basis_pts"] = m["if_close"] - m["spot_close"]
+        m["basis_pct"] = (m["basis_pts"] / m["spot_close"]) * 100.0
+        m["ann_basis_pct"] = m["basis_pct"] * 12.0
+        return [
+            {
+                "date": r.date.strftime("%Y-%m-%d"),
+                "if_close": round(float(r.if_close), 2),
+                "spot_close": round(float(r.spot_close), 2),
+                "basis_pts": round(float(r.basis_pts), 2),
+                "basis_pct": round(float(r.basis_pct), 2),
+                "ann_basis_pct": round(float(r.ann_basis_pct), 2),
+            }
+            for r in m.tail(250).itertuples(index=False)
+        ]
 
-    # 4. Official SSE Option PCR (Last 8 valid trading days -> Volume PCR [流水] vs OI PCR [存量] STRICTLY SEPARATE!)
-    pcr_rows: list[dict[str, Any]] = []
-    for back in range(0, 14):
-        if len(pcr_rows) >= 8:
-            break
-        d_try = today - timedelta(days=back)
-        if d_try.weekday() >= 5:
-            continue
-        ds = d_try.strftime("%Y%m%d")
-        try:
-            odf = ak.option_daily_stats_sse(date=ds)
+    def _task_pcr() -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        def _one_pcr(d_try):
+            odf = ak.option_daily_stats_sse(date=d_try.strftime("%Y%m%d"))
             if odf is None or odf.empty:
-                continue
+                return None
             call_vol = pd.to_numeric(odf["认购成交量"], errors="coerce").sum()
             put_vol = pd.to_numeric(odf["认沽成交量"], errors="coerce").sum()
             call_oi = pd.to_numeric(odf["未平仓认购合约数"], errors="coerce").sum()
             put_oi = pd.to_numeric(odf["未平仓认沽合约数"], errors="coerce").sum()
             if call_vol > 0 and call_oi > 0:
-                pcr_rows.append(
-                    {
-                        "date": d_try.strftime("%Y-%m-%d"),
-                        "vol_pcr": round(float(put_vol / call_vol * 100.0), 2),
-                        "oi_pcr": round(float(put_oi / call_oi * 100.0), 2),
-                        "total_vol": int(call_vol + put_vol),
-                    }
-                )
-        except Exception:
-            continue
-    payload["option_pcr_history"] = sorted(pcr_rows, key=lambda x: x["date"])
+                return {
+                    "date": d_try.strftime("%Y-%m-%d"),
+                    "vol_pcr": round(float(put_vol / call_vol * 100.0), 2),
+                    "oi_pcr": round(float(put_oi / call_oi * 100.0), 2),
+                    "total_vol": int(call_vol + put_vol),
+                }
+            return None
 
-    # 5. Core Wide-Base ETF Official Shares (SSE flagship wide-base ETFs over last 8 valid trading days!)
-    core_wide_codes = {"510300", "510050", "510500", "512100", "588000", "510330", "510310", "512050"}
-    etf_rows: list[dict[str, Any]] = []
-    for back in range(0, 14):
-        if len(etf_rows) >= 8:
-            break
-        d_try = today - timedelta(days=back)
-        if d_try.weekday() >= 5:
-            continue
-        ds = d_try.strftime("%Y%m%d")
+        ex_p = ThreadPoolExecutor(max_workers=4)
+        futs = [ex_p.submit(_one_pcr, d) for d in recent_weekdays]
         try:
-            sdf = ak.fund_etf_scale_sse(date=ds)
-            if sdf is None or sdf.empty or "基金代码" not in sdf.columns:
-                continue
-            sub = sdf[sdf["基金代码"].astype(str).isin(core_wide_codes)]
-            tot_sh = pd.to_numeric(sub["基金份额"], errors="coerce").sum() / 1e8  # 亿份
-            if tot_sh > 0:
-                etf_rows.append({"date": d_try.strftime("%Y-%m-%d"), "shares_yi": round(float(tot_sh), 2)})
+            for f in as_completed(futs, timeout=12.0):
+                try:
+                    r = f.result(timeout=1.0)
+                    if r:
+                        rows.append(r)
+                except Exception:
+                    pass
         except Exception:
-            continue
-    payload["wide_etf_shares"] = sorted(etf_rows, key=lambda x: x["date"])
+            pass
+        finally:
+            ex_p.shutdown(wait=False, cancel_futures=True)
+        return sorted(rows, key=lambda x: x["date"])
+
+    def _task_wide_etf() -> list[dict[str, Any]]:
+        core_wide_codes = {"510300", "510050", "510500", "512100", "588000", "510330", "510310", "512050"}
+        rows: list[dict[str, Any]] = []
+        def _one_etf(d_try):
+            sdf = ak.fund_etf_scale_sse(date=d_try.strftime("%Y%m%d"))
+            if sdf is None or sdf.empty or "基金代码" not in sdf.columns:
+                return None
+            sub = sdf[sdf["基金代码"].astype(str).isin(core_wide_codes)]
+            tot_sh = pd.to_numeric(sub["基金份额"], errors="coerce").sum() / 1e8
+            if tot_sh > 0:
+                return {"date": d_try.strftime("%Y-%m-%d"), "shares_yi": round(float(tot_sh), 2)}
+            return None
+
+        ex_e = ThreadPoolExecutor(max_workers=4)
+        futs = [ex_e.submit(_one_etf, d) for d in recent_weekdays]
+        try:
+            for f in as_completed(futs, timeout=12.0):
+                try:
+                    r = f.result(timeout=1.0)
+                    if r:
+                        rows.append(r)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            ex_e.shutdown(wait=False, cancel_futures=True)
+        return sorted(rows, key=lambda x: x["date"])
+
+    bruce_tasks = {
+        "dr007_history": _task_dr007,
+        "buffett_history": _task_buffett,
+        "if_basis_history": _task_if_basis,
+        "option_pcr_history": _task_pcr,
+        "wide_etf_shares": _task_wide_etf,
+    }
+    ex_b = ThreadPoolExecutor(max_workers=5)
+    fmap_b = {ex_b.submit(fn): k for k, fn in bruce_tasks.items()}
+    try:
+        for fut in as_completed(fmap_b, timeout=16.0):
+            k = fmap_b[fut]
+            try:
+                res = fut.result(timeout=1.0)
+                if res:
+                    payload[k] = res
+            except Exception:
+                pass
+    except Exception:
+        pass
+    finally:
+        ex_b.shutdown(wait=False, cancel_futures=True)
 
     if payload["dr007_history"] or payload["if_basis_history"] or payload["option_pcr_history"]:
         save_kv(cache_key, payload)
@@ -1333,10 +1415,12 @@ def fetch_bruce_three_layer_data(force: bool = False) -> dict[str, Any]:
 def sync_all_core_data(
     force: bool = False,
     progress_cb: Callable[[float, str], None] | None = None,
+    fast_mode: bool = False,
 ) -> dict[str, Any]:
-    """Sync 6 indices, valuation, breadth, Bruce 3-layer data, multi-day THS flow, macro event radar, external macro, news, and 34 sector ETFs."""
+    """Parallel + timeout-protected sync (works fast on both local PC and overseas Streamlit Cloud/mobile)."""
     summary = {"indices": 0, "sectors": 0, "errors": []}
-    total_steps = len(BROAD_INDICES) + 7 + len(CORE_SECTOR_ETFS)
+    target_etfs = CORE_SECTOR_ETFS[:12] if fast_mode else CORE_SECTOR_ETFS
+    total_steps = len(BROAD_INDICES) + 7 + len(target_etfs)
     step = 0
 
     def _tick(msg: str) -> None:
@@ -1345,66 +1429,86 @@ def sync_all_core_data(
         if progress_cb:
             progress_cb(min(1.0, step / total_steps), msg)
 
-    for idx_sym, meta in BROAD_INDICES.items():
+    # Stage 1: 6 Broad Indices in parallel
+    ex_idx = ThreadPoolExecutor(max_workers=6)
+    fmap_idx = {ex_idx.submit(fetch_index_kline, sym, force): (sym, meta) for sym, meta in BROAD_INDICES.items()}
+    try:
+        for fut in as_completed(fmap_idx, timeout=18.0):
+            sym, meta = fmap_idx[fut]
+            try:
+                df = fut.result(timeout=1.0)
+                if df is not None and not df.empty:
+                    summary["indices"] += 1
+            except Exception as e:
+                summary["errors"].append(f"{meta['name']}: {e}")
+            _tick(f"已同步大盘指数：{meta['name']}")
+    except Exception:
+        summary["errors"].append("部分大盘指数超时已跳过")
+    finally:
+        ex_idx.shutdown(wait=False, cancel_futures=True)
+
+    # Stage 2: Valuations + Breadth + Bruce 3-Layer + THS Flow + External Macro + Calendar + News in parallel
+    def _sync_valuations():
+        ex_v = ThreadPoolExecutor(max_workers=6)
+        futs_v = [ex_v.submit(fetch_market_valuation, s, force) for s in BROAD_INDICES]
         try:
-            df = fetch_index_kline(idx_sym, force=force)
-            if not df.empty:
-                summary["indices"] += 1
-        except Exception as e:
-            summary["errors"].append(f"{meta['name']}: {e}")
-        _tick(f"同步大盘指数：{meta['name']}")
+            for fv in as_completed(futs_v, timeout=18.0):
+                try:
+                    fv.result(timeout=1.0)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            ex_v.shutdown(wait=False, cancel_futures=True)
 
-    for idx_sym in ("sh000300", "sh000001", "sh000905", "sh000852", "sz399006", "sh000688"):
-        try:
-            fetch_market_valuation(idx_sym, force=force)
-        except Exception as e:
-            summary["errors"].append(f"估值/ERP({idx_sym}): {e}")
-    _tick("同步六大指数各自真实估值与国债收益率(ERP)")
-
+    macro_jobs = [
+        ("六大指数估值与国债收益率(ERP)", _sync_valuations),
+        ("市场宽度、两融与涨跌停", lambda: fetch_market_sentiment_breadth(force=force)),
+        ("布鲁斯三层资金(DR007/IF基差/PCR/ETF份额)", lambda: fetch_bruce_three_layer_data(force=force)),
+        ("同花顺 1/5/10/20日真实行业主力资金", lambda: fetch_ths_industry_flow_multi(force=force)),
+        ("外围市场(美股/港股/汇率/美债/黄金原油)", lambda: fetch_external_macro(force=force)),
+        ("全球重磅事件日历(美联储/CPI/地缘)", lambda: fetch_macro_event_radar(force=force)),
+        ("财联社/新浪政策与财经快讯", lambda: fetch_policy_news(force=force)),
+    ]
+    ex_m = ThreadPoolExecutor(max_workers=6)
+    fmap_m = {ex_m.submit(fn): label for label, fn in macro_jobs}
     try:
-        fetch_market_sentiment_breadth(force=force)
-    except Exception as e:
-        summary["errors"].append(f"情绪与市场宽度: {e}")
-    _tick("同步市场宽度、两融与涨跌停")
+        for fut in as_completed(fmap_m, timeout=24.0):
+            label = fmap_m[fut]
+            try:
+                fut.result(timeout=1.0)
+            except Exception as e:
+                summary["errors"].append(f"{label}: {e}")
+            _tick(f"已完成：{label}")
+    except Exception:
+        summary["errors"].append("部分海外延迟较高的数据源已自动跳过（不影响核心行情）")
+    finally:
+        ex_m.shutdown(wait=False, cancel_futures=True)
 
+    # Save checkpoint immediately so mobile disconnects during ETF phase never lose core sync!
+    save_kv(
+        "last_full_sync",
+        {"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "summary": summary},
+    )
+
+    # Stage 3: Sector ETFs in parallel (10 workers -> ~3-5s instead of 40s!)
+    ex_etf = ThreadPoolExecutor(max_workers=10)
+    fmap_etf = {ex_etf.submit(fetch_etf_kline, meta["symbol"], force): meta for meta in target_etfs}
     try:
-        fetch_bruce_three_layer_data(force=force)
-    except Exception as e:
-        summary["errors"].append(f"布鲁斯三层资金数据(DR007/IF基差/期权PCR/ETF份额): {e}")
-    _tick("同步DR007利率、IF期货基差、期权双口径PCR与宽基ETF份额")
-
-    try:
-        fetch_ths_industry_flow_multi(force=force)
-    except Exception as e:
-        summary["errors"].append(f"行业多日主力资金: {e}")
-    _tick("同步同花顺 1/5/10/20日真实行业主力资金")
-
-    try:
-        fetch_external_macro(force=force)
-    except Exception as e:
-        summary["errors"].append(f"外围宏观: {e}")
-    _tick("同步外围市场(美股/港股/汇率/美债/黄金原油)")
-
-    try:
-        fetch_macro_event_radar(force=force)
-    except Exception as e:
-        summary["errors"].append(f"重大宏观日历与冲击事件: {e}")
-    _tick("同步未来7天全球重磅事件日历(美联储/CPI/地缘)")
-
-    try:
-        fetch_policy_news(force=force)
-    except Exception as e:
-        summary["errors"].append(f"政策快讯: {e}")
-    _tick("同步财联社/新浪政策与财经快讯")
-
-    for meta in CORE_SECTOR_ETFS:
-        try:
-            df = fetch_etf_kline(meta["symbol"], force=force)
-            if not df.empty:
-                summary["sectors"] += 1
-        except Exception as e:
-            summary["errors"].append(f"{meta['name']}: {e}")
-        _tick(f"同步行业ETF：{meta['name']}({meta['symbol']})")
+        for fut in as_completed(fmap_etf, timeout=22.0):
+            meta = fmap_etf[fut]
+            try:
+                df = fut.result(timeout=1.0)
+                if df is not None and not df.empty:
+                    summary["sectors"] += 1
+            except Exception as e:
+                summary["errors"].append(f"{meta['name']}: {e}")
+            _tick(f"已同步行业ETF：{meta['name']}({meta['symbol']})")
+    except Exception:
+        summary["errors"].append("部分行业ETF超时已跳过")
+    finally:
+        ex_etf.shutdown(wait=False, cancel_futures=True)
 
     save_kv(
         "last_full_sync",

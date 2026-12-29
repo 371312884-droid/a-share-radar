@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -14,16 +15,19 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 CACHE_DIR = BASE_DIR / "cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = CACHE_DIR / "a_share_radar.db"
+_DB_LOCK = threading.RLock()
 
 
 def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def init_db() -> None:
-    with get_conn() as conn:
+    with _DB_LOCK, get_conn() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS kline_daily (
@@ -144,7 +148,7 @@ def save_kline(symbol: str, asset_type: str, df: pd.DataFrame) -> None:
         )
         for r in work.itertuples(index=False)
     ]
-    with get_conn() as conn:
+    with _DB_LOCK, get_conn() as conn:
         conn.executemany(
             """
             INSERT OR REPLACE INTO kline_daily
@@ -184,7 +188,7 @@ def get_latest_kline_date(symbol: str, asset_type: str) -> str | None:
 def save_kv(key: str, payload: Any) -> None:
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     text = json.dumps(payload, ensure_ascii=False, default=str)
-    with get_conn() as conn:
+    with _DB_LOCK, get_conn() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO kv_cache (cache_key, updated_at, payload) VALUES (?, ?, ?)",
             (key, now, text),

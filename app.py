@@ -96,18 +96,52 @@ init_db()
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _load_core_state(index_symbol: str, trading_style: str, sync_token: str) -> dict:
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     del sync_token
     idx_meta = BROAD_INDICES.get(index_symbol, BROAD_INDICES["sh000300"])
-    idx_df = fetch_index_kline(index_symbol, force=False)
-    hs300_df = idx_df if index_symbol == "sh000300" else fetch_index_kline("sh000300", force=False)
-    wide_etf_df = fetch_etf_kline(idx_meta["etf"], force=False)
-    valuation = fetch_market_valuation(index_symbol, force=False)
-    sentiment = fetch_market_sentiment_breadth(force=False)
-    bruce_raw = fetch_bruce_three_layer_data(force=False)
-    ths_flow_multi = fetch_ths_industry_flow_multi(force=False)
-    external_macro = fetch_external_macro(force=False)
-    macro_events = fetch_macro_event_radar(force=False)
-    policy_news = fetch_policy_news(force=False)
+
+    tasks = {
+        "idx_df": lambda: fetch_index_kline(index_symbol, force=False),
+        "hs300_df": lambda: fetch_index_kline("sh000300", force=False),
+        "wide_etf_df": lambda: fetch_etf_kline(idx_meta["etf"], force=False),
+        "valuation": lambda: fetch_market_valuation(index_symbol, force=False),
+        "sentiment": lambda: fetch_market_sentiment_breadth(force=False),
+        "bruce_raw": lambda: fetch_bruce_three_layer_data(force=False),
+        "ths_flow_multi": lambda: fetch_ths_industry_flow_multi(force=False),
+        "external_macro": lambda: fetch_external_macro(force=False),
+        "macro_events": lambda: fetch_macro_event_radar(force=False),
+        "policy_news": lambda: fetch_policy_news(force=False),
+    }
+    fetched: dict = {}
+    ex = ThreadPoolExecutor(max_workers=6)
+    fmap = {ex.submit(fn): k for k, fn in tasks.items()}
+    try:
+        for fut in as_completed(fmap, timeout=22.0):
+            k = fmap[fut]
+            try:
+                fetched[k] = fut.result(timeout=1.0)
+            except Exception:
+                fetched[k] = None
+    except Exception:
+        pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+    import pandas as pd
+
+    idx_df = fetched.get("idx_df") if isinstance(fetched.get("idx_df"), pd.DataFrame) else pd.DataFrame()
+    hs300_df = idx_df if index_symbol == "sh000300" else (
+        fetched.get("hs300_df") if isinstance(fetched.get("hs300_df"), pd.DataFrame) else pd.DataFrame()
+    )
+    wide_etf_df = fetched.get("wide_etf_df") if isinstance(fetched.get("wide_etf_df"), pd.DataFrame) else pd.DataFrame()
+    valuation = fetched.get("valuation") or {}
+    sentiment = fetched.get("sentiment") or {}
+    bruce_raw = fetched.get("bruce_raw") or {}
+    ths_flow_multi = fetched.get("ths_flow_multi") or {}
+    external_macro = fetched.get("external_macro") or {}
+    macro_events = fetched.get("macro_events") or {}
+    policy_news = fetched.get("policy_news") or []
 
     bruce_layers = evaluate_bruce_three_layers(
         valuation=valuation,
@@ -183,19 +217,8 @@ with st.sidebar:
     sync_time = last_sync.get("time", "尚未同步") if isinstance(last_sync, dict) else "尚未同步"
     st.caption(f"最近完整同步：{sync_time}")
 
-    if st.button("🔄 一键同步真实数据", type="primary", width="stretch"):
-        pbar = st.progress(0.0, text="正在连接真实数据源...")
-        res = sync_all_core_data(
-            force=True,
-            progress_cb=lambda frac, msg: pbar.progress(frac, text=msg),
-        )
-        pbar.empty()
-        st.cache_data.clear()
-        st.success(f"同步完成！大盘 {res['indices']} 个，行业ETF {res['sectors']} 个。")
-        if res["errors"]:
-            with st.expander("查看部分跳过项"):
-                st.write(res["errors"])
-        st.rerun()
+    trigger_full_sync = st.button("🔄 一键完整同步真实数据", type="primary", width="stretch")
+    trigger_fast_sync = st.button("⚡ 手机极速同步（核心大盘+12板块）", width="stretch")
 
     st.divider()
     # Auto-detect real LAN IPv4 (skip 198.18.x.x VPN TUN adapter) for mobile access
@@ -220,6 +243,28 @@ with st.sidebar:
     st.caption(
         "风险提示：本平台为个人量化数据与历史统计工具，不构成投资建议。"
     )
+
+# Mobile-friendly main-area sync bar (visible even when sidebar is collapsed on phone!)
+if sync_time == "尚未同步":
+    st.warning("📡 当前云端尚未同步过行情数据（点下方按钮约 15 秒完成并行拉取，手机与电脑共享同步结果）。")
+    if st.button("🔄 立即同步真实行情数据（手机推荐）", type="primary"):
+        trigger_full_sync = True
+
+if trigger_full_sync or trigger_fast_sync:
+    mode_txt = "极速并行" if trigger_fast_sync else "完整并行"
+    pbar = st.progress(0.0, text=f"正在{mode_txt}拉取真实数据源（超时自动跳过，不再卡死）...")
+    res = sync_all_core_data(
+        force=True,
+        fast_mode=trigger_fast_sync,
+        progress_cb=lambda frac, msg: pbar.progress(frac, text=msg),
+    )
+    pbar.empty()
+    st.cache_data.clear()
+    st.success(f"同步完成！大盘 {res['indices']} 个，行业ETF {res['sectors']} 个。")
+    if res["errors"]:
+        with st.expander("查看部分海外延迟跳过项"):
+            st.write(res["errors"])
+    st.rerun()
 
 state = _load_core_state(selected_idx, trading_style, sync_time)
 render_glossary_expander()
